@@ -215,7 +215,8 @@ def load_ui_state():
     return {}
 
 
-def save_ui_state(x, y, w, h, auto_bullet, hide_titlebar, alpha=WINDOW_ALPHA, font_size=DEFAULT_FONT_SIZE):
+def save_ui_state(x, y, w, h, auto_bullet, hide_titlebar, alpha=WINDOW_ALPHA,
+                  font_size=DEFAULT_FONT_SIZE, lock_window=False):
     try:
         payload = {
             "x": x,
@@ -226,6 +227,7 @@ def save_ui_state(x, y, w, h, auto_bullet, hide_titlebar, alpha=WINDOW_ALPHA, fo
             "hide_titlebar": bool(hide_titlebar),
             "alpha": round(float(alpha), 2),
             "font_size": int(font_size),
+            "lock_window": bool(lock_window),
         }
         _atomic_write(UI_FILE, json.dumps(payload))
     except Exception:
@@ -283,9 +285,13 @@ class NoteApp:
         self.settings_msg = None
         self.alpha_label = None
         self.font_label = None
+        self._old_proc = None
+        self._wndproc_cb = None
+        self._hook_hwnd = None
         self.ui_state = load_ui_state()
         self.auto_bullet_var = tk.BooleanVar(value=bool(self.ui_state.get("auto_bullet", True)))
         self.hide_titlebar_var = tk.BooleanVar(value=bool(self.ui_state.get("hide_titlebar", False)))
+        self.lock_var = tk.BooleanVar(value=bool(self.ui_state.get("lock_window", False)))
         self.alpha_var = tk.DoubleVar(value=clamp_alpha(self.ui_state.get("alpha", WINDOW_ALPHA)))
         self.editor_font_size = clamp_font_size(self.ui_state.get("font_size", DEFAULT_FONT_SIZE))
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
@@ -301,6 +307,7 @@ class NoteApp:
             root.overrideredirect(True)
         self._restore_geometry()
         root.minsize(360, 240)
+        root.resizable(not self.lock_var.get(), not self.lock_var.get())
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.title_font = ("Microsoft YaHei UI", 11, "bold")
@@ -343,7 +350,8 @@ class NoteApp:
         self.close_btn.bind("<Button-1>", lambda e: self.on_close())
         self.close_btn.bind("<Enter>", lambda e: self.close_btn.configure(fg=ERR_COLOR))
         self.close_btn.bind("<Leave>", lambda e: self.close_btn.configure(fg=MUTED))
-        for widget in (header, title_label, self.date_label):
+        self.header_drag_widgets = (header, title_label, self.date_label)
+        for widget in self.header_drag_widgets:
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._on_drag)
             widget.bind("<ButtonRelease-1>", self._end_drag)
@@ -628,6 +636,7 @@ class NoteApp:
         self.back_job = None
         try:
             if self.root.winfo_exists():
+                self._install_lock_hook()
                 self.send_to_back()
         except Exception:
             pass
@@ -693,7 +702,7 @@ class NoteApp:
         except Exception:
             pass
         win.protocol("WM_DELETE_WINDOW", self._close_settings)
-        w, h = 360, 420
+        w, h = 360, 462
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         x = min(max(0, self.root.winfo_x() + 40), max(0, sw - w))
         y = min(max(0, self.root.winfo_y() + 60), max(0, sh - h))
@@ -708,6 +717,7 @@ class NoteApp:
         row_font = ("Microsoft YaHei UI", 10)
         self._settings_check(body, "自动分点", self.auto_bullet_var, self.toggle_auto_bullet, "回车自动续点", row_font)
         self._settings_check(body, "隐藏标题栏", self.hide_titlebar_var, self.toggle_titlebar, "只留桌面便签", row_font)
+        self._settings_check(body, "锁定窗口", self.lock_var, self.toggle_lock_window, "不可拖动/缩放", row_font)
         self._settings_check(body, "开机自启", self.autostart_var, self.toggle_autostart, "登录后自动运行", row_font)
 
         alpha_row = tk.Frame(body, bg=BG)
@@ -943,6 +953,7 @@ class NoteApp:
                 self.hide_titlebar_var.get(),
                 round(self.alpha_var.get(), 2),
                 self.editor_font_size,
+                self.lock_var.get(),
             )
 
     # ---------- 标题栏隐藏 / 显示、拖动与缩放 ----------
@@ -952,6 +963,28 @@ class NoteApp:
             self.close_btn.pack(side="right")
         else:
             self.close_btn.pack_forget()
+        locked = bool(self.lock_var.get())
+        for widget in self.header_drag_widgets:
+            widget.configure(cursor="arrow" if locked else "fleur")
+        if locked:
+            self.grip.configure(cursor="arrow")
+            for item in self.grip.find_all():
+                self.grip.itemconfigure(item, fill="#E0D5BC")
+        else:
+            self.grip.configure(cursor="size_nw_se")
+            for item in self.grip.find_all():
+                self.grip.itemconfigure(item, fill=MUTED)
+
+    def toggle_lock_window(self):
+        locked = bool(self.lock_var.get())
+        try:
+            self.root.resizable(not locked, not locked)
+        except Exception:
+            pass
+        self._drag_off = None
+        self._resize_origin = None
+        self._update_frame_controls()
+        self._persist_ui_state()
 
     def toggle_titlebar(self):
         self._apply_frameless(bool(self.hide_titlebar_var.get()))
@@ -969,15 +1002,21 @@ class NoteApp:
         root.overrideredirect(hide)
         root.deiconify()
         root.geometry(f"{w}x{h}+{x}+{y}")
+        try:
+            root.resizable(not self.lock_var.get(), not self.lock_var.get())
+        except Exception:
+            pass
         self._update_frame_controls()
         self.text.focus_set()
         self._schedule_back(40)
 
     def _start_drag(self, event):
+        if self.lock_var.get():
+            return
         self._drag_off = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _on_drag(self, event):
-        if not self._drag_off:
+        if self.lock_var.get() or not self._drag_off:
             return
         x = event.x_root - self._drag_off[0]
         y = event.y_root - self._drag_off[1]
@@ -988,15 +1027,80 @@ class NoteApp:
         self._persist_ui_state()
 
     def _start_resize(self, event):
+        if self.lock_var.get():
+            return
         self._resize_origin = (event.x_root, event.y_root, self.root.winfo_width(), self.root.winfo_height())
 
     def _on_resize(self, event):
-        if not self._resize_origin:
+        if self.lock_var.get() or not self._resize_origin:
             return
         ox, oy, w0, h0 = self._resize_origin
         w = max(360, w0 + event.x_root - ox)
         h = max(240, h0 + event.y_root - oy)
         self.root.geometry(f"{w}x{h}")
+
+    # ---------- 锁定窗口：拦截系统标题栏拖动/缩放 ----------
+
+    def _install_lock_hook(self):
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self._top_hwnd()
+            if self._hook_hwnd == hwnd and self._old_proc:
+                return
+            WNDPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t
+            )
+            if self._wndproc_cb is None:
+                self._wndproc_cb = WNDPROC(self._wndproc)
+            user32.CallWindowProcW.restype = ctypes.c_ssize_t
+            user32.CallWindowProcW.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t
+            ]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+            if ctypes.sizeof(ctypes.c_void_p) == 8:
+                set_long = user32.SetWindowLongPtrW
+            else:
+                set_long = user32.SetWindowLongW
+            set_long.restype = ctypes.c_void_p
+            set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            old = set_long(hwnd, -4, ctypes.cast(self._wndproc_cb, ctypes.c_void_p))
+            if old:
+                self._old_proc = old
+                self._hook_hwnd = hwnd
+        except Exception:
+            self._old_proc = None
+
+    def _uninstall_lock_hook(self):
+        try:
+            if self._old_proc and self._hook_hwnd:
+                user32 = ctypes.windll.user32
+                if ctypes.sizeof(ctypes.c_void_p) == 8:
+                    user32.SetWindowLongPtrW(self._hook_hwnd, -4, self._old_proc)
+                else:
+                    user32.SetWindowLongW(self._hook_hwnd, -4, self._old_proc)
+        except Exception:
+            pass
+        self._old_proc = None
+        self._hook_hwnd = None
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if self.lock_var.get():
+                # 标题栏左键/双击/右键（移动、最大化、系统菜单）
+                if msg in (0x00A1, 0x00A3, 0x00A4) and wparam == 2:
+                    return 0
+                # Alt+空格系统菜单里的“移动/大小”
+                if msg == 0x0112 and (wparam & 0xFFF0) in (0xF000, 0xF010):
+                    return 0
+        except Exception:
+            pass
+        try:
+            if self._old_proc:
+                return ctypes.windll.user32.CallWindowProcW(self._old_proc, hwnd, msg, wparam, lparam)
+            return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        except Exception:
+            return 0
 
     def _highlight_times(self):
         text = self.text
@@ -1161,6 +1265,7 @@ class NoteApp:
         except Exception:
             pass
         self._persist_ui_state()
+        self._uninstall_lock_hook()
         self.root.destroy()
 
 
