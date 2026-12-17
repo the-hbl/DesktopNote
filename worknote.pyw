@@ -2,12 +2,15 @@
 """桌面工作备忘：贴在桌面的轻量便签，边输入边自动保存，自动分点，支持开机自启。"""
 
 import ctypes
+from ctypes import wintypes
+import faulthandler
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import traceback
 import winreg
 from datetime import datetime
 
@@ -24,6 +27,66 @@ UI_FILE = os.path.join(DEFAULT_DIR, "ui.json")
 DATA_DIR = DEFAULT_DIR
 DATA_FILE = os.path.join(DATA_DIR, "note.json")
 BAK_FILE = os.path.join(DATA_DIR, "note.bak.json")
+ERROR_LOG = os.path.join(DEFAULT_DIR, "error.log")
+
+TRAY_CALLBACK_MSG = 0x8000 + 0x20
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", ctypes.c_void_p),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", ctypes.c_void_p),
+        ("szTip", ctypes.c_wchar * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", ctypes.c_wchar * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", ctypes.c_wchar * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_byte * 16),
+        ("hBalloonIcon", ctypes.c_void_p),
+    ]
+
+
+_user32 = ctypes.windll.user32
+_kernel32 = ctypes.windll.kernel32
+_shell32 = ctypes.windll.shell32
+try:
+    _user32.GetParent.argtypes = [ctypes.c_void_p]
+    _user32.GetParent.restype = ctypes.c_void_p
+    _user32.GetForegroundWindow.restype = ctypes.c_void_p
+    _user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    _user32.SetWindowPos.restype = ctypes.c_int
+    _user32.FindWindowW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    _user32.FindWindowW.restype = ctypes.c_void_p
+    _user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.ShowWindow.restype = ctypes.c_int
+    _user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    _user32.SetForegroundWindow.restype = ctypes.c_int
+    _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    _kernel32.CreateMutexW.restype = ctypes.c_void_p
+    _kernel32.GetLastError.restype = ctypes.c_uint
+    _user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
+    _user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+    _user32.SetWindowLongW.restype = ctypes.c_long
+    _user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _user32.LoadIconW.restype = ctypes.c_void_p
+    _user32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
+    _user32.RegisterWindowMessageW.restype = ctypes.c_uint
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = ctypes.c_int
+    _shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+    _shell32.Shell_NotifyIconW.restype = ctypes.c_int
+except Exception:
+    pass
 
 PAPER = "#FFFDF5"
 BG = "#FFF8E7"
@@ -257,16 +320,61 @@ _mutex_handle = None
 
 def already_running():
     global _mutex_handle
-    _mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\" + APP_ID)
-    return ctypes.windll.kernel32.GetLastError() == 183
+    _mutex_handle = _kernel32.CreateMutexW(None, False, "Local\\" + APP_ID)
+    return _kernel32.GetLastError() == 183
 
 
 def focus_existing_window():
-    user32 = ctypes.windll.user32
-    hwnd = user32.FindWindowW(None, TITLE)
+    hwnd = _user32.FindWindowW(None, TITLE)
     if hwnd:
-        user32.ShowWindow(hwnd, 9)
-        user32.SetForegroundWindow(hwnd)
+        _user32.ShowWindow(hwnd, 9)
+        _user32.SetForegroundWindow(hwnd)
+
+
+# ---------- 错误日志（pythonw 无控制台，避免回调异常导致静默退出） ----------
+
+_log_file_handle = None
+
+
+def log_error(text):
+    try:
+        os.makedirs(DEFAULT_DIR, exist_ok=True)
+        if os.path.exists(ERROR_LOG) and os.path.getsize(ERROR_LOG) > 512 * 1024:
+            try:
+                os.replace(ERROR_LOG, ERROR_LOG + ".old")
+            except OSError:
+                pass
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {str(text).rstrip()}\n")
+    except Exception:
+        pass
+
+
+def setup_error_logging():
+    """pythonw 下 sys.stdout/sys.stderr 为 None：改写到日志文件，并开启崩溃转储。"""
+    global _log_file_handle
+    try:
+        os.makedirs(DEFAULT_DIR, exist_ok=True)
+        if _log_file_handle is None:
+            _log_file_handle = open(ERROR_LOG, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = _log_file_handle
+        if sys.stderr is None:
+            sys.stderr = _log_file_handle
+        try:
+            faulthandler.enable(file=_log_file_handle, all_threads=True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    def hook(exc_type, exc, tb):
+        try:
+            log_error("".join(traceback.format_exception(exc_type, exc, tb)))
+        except Exception:
+            pass
+
+    sys.excepthook = hook
 
 
 # ---------- 界面 ----------
@@ -288,6 +396,13 @@ class NoteApp:
         self._old_proc = None
         self._wndproc_cb = None
         self._hook_hwnd = None
+        self.tray_job = None
+        self._tray_added = False
+        self._tray_nid = None
+        self._tray_icon = None
+        self._tray_event = None
+        self._tray_menu = None
+        self._taskbar_created_msg = 0
         self.ui_state = load_ui_state()
         self.auto_bullet_var = tk.BooleanVar(value=bool(self.ui_state.get("auto_bullet", True)))
         self.hide_titlebar_var = tk.BooleanVar(value=bool(self.ui_state.get("hide_titlebar", False)))
@@ -296,6 +411,8 @@ class NoteApp:
         self.editor_font_size = clamp_font_size(self.ui_state.get("font_size", DEFAULT_FONT_SIZE))
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         self.frameless = bool(self.hide_titlebar_var.get())
+        self._locked = bool(self.lock_var.get())
+        root.report_callback_exception = self._report_callback_exception
 
         root.title(TITLE)
         root.configure(bg=BG)
@@ -323,6 +440,11 @@ class NoteApp:
         # 失去焦点时沉到所有窗口下方，保持贴在桌面上
         root.bind("<FocusOut>", self.on_window_focus_out)
         self._schedule_back(120)
+        try:
+            self._taskbar_created_msg = _user32.RegisterWindowMessageW("TaskbarCreated")
+        except Exception:
+            self._taskbar_created_msg = 0
+        self.tray_job = self.root.after(120, self._poll_tray)
 
     def _restore_geometry(self):
         sw = self.root.winfo_screenwidth()
@@ -617,12 +739,22 @@ class NoteApp:
                 return "break"
         return None
 
+    def _report_callback_exception(self, exc, val, tb):
+        """界面回调异常只记录日志并在状态栏提示，不再让进程退出。"""
+        try:
+            log_error("".join(traceback.format_exception(exc, val, tb)))
+        except Exception:
+            pass
+        try:
+            self.set_status("出现异常，已记录日志", ERR_COLOR)
+        except Exception:
+            pass
+
     # ---------- 贴桌面（沉底，不覆盖其他窗口） ----------
 
     def _top_hwnd(self):
-        user32 = ctypes.windll.user32
         wid = self.root.winfo_id()
-        return user32.GetParent(wid) or wid
+        return _user32.GetParent(wid) or wid
 
     def _schedule_back(self, delay):
         if self.back_job is not None:
@@ -637,15 +769,129 @@ class NoteApp:
         try:
             if self.root.winfo_exists():
                 self._install_lock_hook()
+                self._hide_from_taskbar()
+                self._add_tray_icon()
                 self.send_to_back()
+        except Exception:
+            pass
+
+    def _hide_from_taskbar(self):
+        """不占任务栏按钮（由右下角托盘图标代替）。"""
+        try:
+            hwnd = self._top_hwnd()
+            ex = _user32.GetWindowLongW(hwnd, -20)
+            want = (ex & ~0x00040000) | 0x00000080  # 去掉 WS_EX_APPWINDOW，加上 WS_EX_TOOLWINDOW
+            if want == ex:
+                return
+            _user32.SetWindowLongW(hwnd, -20, want)
+            if self.root.state() == "normal":
+                # 隐藏再显示让任务栏移除按钮（不激活窗口）
+                _user32.ShowWindow(hwnd, 0)
+                _user32.ShowWindow(hwnd, 8)
+                _user32.SetWindowLongW(hwnd, -20, want)
+        except Exception:
+            pass
+
+    # ---------- 右下角托盘图标 ----------
+
+    def _add_tray_icon(self):
+        try:
+            if self._tray_added:
+                return
+            hwnd = self._top_hwnd()
+            if not hwnd:
+                return
+            if self._tray_icon is None:
+                self._tray_icon = _user32.LoadIconW(None, 32512)  # 系统默认应用图标
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = 0x1 | 0x2 | 0x4  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = TRAY_CALLBACK_MSG
+            nid.hIcon = self._tray_icon
+            nid.szTip = "工作备忘（左键显示，右键菜单）"
+            ok = _shell32.Shell_NotifyIconW(0, ctypes.byref(nid))  # NIM_ADD
+            if not ok:
+                ok = _shell32.Shell_NotifyIconW(1, ctypes.byref(nid))  # 已存在则 NIM_MODIFY
+            if ok:
+                self._tray_nid = nid
+                self._tray_added = True
+        except Exception:
+            pass
+
+    def _remove_tray_icon(self):
+        try:
+            if self._tray_added and self._tray_nid is not None:
+                _shell32.Shell_NotifyIconW(2, ctypes.byref(self._tray_nid))  # NIM_DELETE
+        except Exception:
+            pass
+        self._tray_added = False
+
+    def _poll_tray(self):
+        self.tray_job = None
+        if not self.root.winfo_exists():
+            return
+        try:
+            if not self._tray_added:
+                self._add_tray_icon()
+            ev = self._tray_event
+            self._tray_event = None
+            if ev == "left":
+                self.show_window()
+            elif ev == "right":
+                self._popup_tray_menu()
+        except Exception:
+            log_error(traceback.format_exc())
+        finally:
+            try:
+                if self.root.winfo_exists():
+                    self.tray_job = self.root.after(120, self._poll_tray)
+            except Exception:
+                pass
+
+    def _popup_tray_menu(self):
+        if self._tray_menu is None:
+            menu = tk.Menu(self.root, tearoff=0)
+            menu.add_command(label="显示便签", command=self.show_window)
+            menu.add_command(label="隐藏便签", command=self.hide_window)
+            menu.add_separator()
+            menu.add_command(label="退出", command=self.on_close)
+            self._tray_menu = menu
+        pt = wintypes.POINT()
+        _user32.GetCursorPos(ctypes.byref(pt))
+        try:
+            self._tray_menu.tk_popup(pt.x, pt.y)
+        finally:
+            try:
+                self._tray_menu.grab_release()
+            except Exception:
+                pass
+
+    def show_window(self):
+        try:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            hwnd = self._top_hwnd()
+            _user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            _user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # 置顶显示、不改位置大小
+            _user32.SetForegroundWindow(hwnd)
+            self._hide_from_taskbar()
+            self.text.focus_set()
+        except Exception:
+            pass
+
+    def hide_window(self):
+        try:
+            self._persist_ui_state()
+            self.root.withdraw()
         except Exception:
             pass
 
     def send_to_back(self):
         try:
-            user32 = ctypes.windll.user32
             hwnd = self._top_hwnd()
-            user32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # HWND_BOTTOM, 不改位置大小、不抢焦点
+            _user32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # HWND_BOTTOM, 不改位置大小、不抢焦点
         except Exception:
             try:
                 self.root.lower()
@@ -661,7 +907,7 @@ class NoteApp:
         try:
             if not self.root.winfo_exists():
                 return
-            fg = ctypes.windll.user32.GetForegroundWindow()
+            fg = _user32.GetForegroundWindow()
             if fg != self._top_hwnd():
                 if self.save_job is not None:
                     self.root.after_cancel(self.save_job)
@@ -963,7 +1209,7 @@ class NoteApp:
             self.close_btn.pack(side="right")
         else:
             self.close_btn.pack_forget()
-        locked = bool(self.lock_var.get())
+        locked = bool(self._locked)
         for widget in self.header_drag_widgets:
             widget.configure(cursor="arrow" if locked else "fleur")
         if locked:
@@ -977,6 +1223,7 @@ class NoteApp:
 
     def toggle_lock_window(self):
         locked = bool(self.lock_var.get())
+        self._locked = locked
         try:
             self.root.resizable(not locked, not locked)
         except Exception:
@@ -1085,16 +1332,25 @@ class NoteApp:
         self._hook_hwnd = None
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
-        try:
-            if self.lock_var.get():
-                # 标题栏左键/双击/右键（移动、最大化、系统菜单）
-                if msg in (0x00A1, 0x00A3, 0x00A4) and wparam == 2:
-                    return 0
-                # Alt+空格系统菜单里的“移动/大小”
-                if msg == 0x0112 and (wparam & 0xFFF0) in (0xF000, 0xF010):
-                    return 0
-        except Exception:
-            pass
+        # 注意：WndProc 里不调用任何 Tcl/Tk 接口，只用普通 Python 变量，避免重入
+        if msg == TRAY_CALLBACK_MSG:
+            lp = lparam & 0xFFFF
+            if lp in (0x0202, 0x0203):  # 左键抬起/双击
+                self._tray_event = "left"
+            elif lp in (0x0205, 0x007B):  # 右键抬起/右键菜单
+                self._tray_event = "right"
+            return 0
+        if self._taskbar_created_msg and msg == self._taskbar_created_msg:
+            # 资源管理器重启后需要重新添加托盘图标
+            self._tray_added = False
+            return 0
+        if self._locked:
+            # 标题栏左键/双击/右键（移动、最大化、系统菜单）
+            if msg in (0x00A1, 0x00A3, 0x00A4) and wparam == 2:
+                return 0
+            # Alt+空格系统菜单里的“移动/大小”
+            if msg == 0x0112 and (wparam & 0xFFF0) in (0xF000, 0xF010):
+                return 0
         try:
             if self._old_proc:
                 return ctypes.windll.user32.CallWindowProcW(self._old_proc, hwnd, msg, wparam, lparam)
@@ -1255,7 +1511,7 @@ class NoteApp:
     # ---------- 退出 ----------
 
     def on_close(self):
-        for name in ("save_job", "focus_job", "date_job", "back_job"):
+        for name in ("save_job", "focus_job", "date_job", "back_job", "tray_job"):
             job = getattr(self, name)
             if job is not None:
                 self.root.after_cancel(job)
@@ -1265,7 +1521,9 @@ class NoteApp:
         except Exception:
             pass
         self._persist_ui_state()
+        self._remove_tray_icon()
         self._uninstall_lock_hook()
+        log_error("正常关闭")
         self.root.destroy()
 
 
@@ -1280,6 +1538,7 @@ def enable_dpi_awareness():
 
 
 def main():
+    setup_error_logging()
     enable_dpi_awareness()
     if already_running():
         focus_existing_window()
@@ -1287,7 +1546,12 @@ def main():
     init_data_dir()
     root = tk.Tk()
     NoteApp(root)
-    root.mainloop()
+    log_error(f"启动 pid={os.getpid()}")
+    try:
+        root.mainloop()
+    except Exception:
+        log_error(traceback.format_exc())
+        raise
 
 
 if __name__ == "__main__":
